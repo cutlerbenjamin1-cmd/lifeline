@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# lifeline runtime injection log
+inject.log
+*.log
+
+# editors, OS cruft
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

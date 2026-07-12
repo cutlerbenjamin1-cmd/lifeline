@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "lifeline": {
+      "command": "python",
+      "args": ["C:/path/to/lifeline/server.py"],
+      "env": {
+        "LIFELINE_TARGET_MATCH": "my-mcp/server.py",
+        "LIFELINE_TARGET_LABEL": "my-mcp"
+      }
+    }
+  }
+}
