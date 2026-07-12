@@ -2,12 +2,13 @@
 
 A tiny watchdog MCP server for Claude Code on Windows.
 
-When the MCP server you actually work with crashes or hangs, its tools stop
-responding and there is no tool left to call to fix it. lifeline is that tool. It
-runs as a separate MCP server, on system Python, with zero dependencies, so it
-stays up when the other one goes down. It can kill the stuck server and drive
-Claude Code's `/mcp` reconnect for you, and it gives you a fallback shell and
-file reader in the meantime.
+When the MCP server Claude Code is working through crashes or hangs, its tools
+stop responding and there is no tool left to call to fix it, so the session
+stalls until someone steps in. lifeline is a second MCP server that removes that
+dead end. It runs separately, on system Python, with zero dependencies, so it
+stays up when the other one goes down. Claude can call its `reboot` tool to kill
+the stuck server and drive Claude Code's `/mcp` reconnect, then pick the task
+back up on its own, with a fallback shell and file reader to use in the meantime.
 
 It is deliberately small and self-contained: one stdlib-only file, raw JSON-RPC
 over stdio, no MCP SDK. There is almost nothing in it that can break.
