@@ -70,10 +70,12 @@ the shape:
 Everything you need to change is the CONFIG block at the top of `server.py`, or
 the matching `LIFELINE_*` environment variables:
 
-- `TARGET_MATCH` - a substring that uniquely identifies your server's launch
-  command. `server.py` works if it is your only Python MCP server; if you run
-  several, narrow it (for example `my-mcp/server.py`, or a distinctive folder
-  name). Matching is already limited to your Claude Code session's process tree.
+- `TARGET_MATCH` - part of your server's launch command that identifies it,
+  matched as whole path pieces: `server.py` matches `.../server.py` but not
+  `embedding_server.py`. It works as-is if your MCP server is the only Python
+  `server.py` you launch; if you run several, narrow it (for example
+  `my-mcp/server.py`, or a distinctive folder name). Matching is already limited
+  to your Claude Code session's process tree, except for `kill_all`.
 - `TARGET_LABEL` - cosmetic name used in status and log messages.
 - `SHELL_CWD` - working directory for the `shell` tool.
 

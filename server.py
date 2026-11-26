@@ -32,9 +32,10 @@ SYSTEM_PYTHON = sys.executable
 # reboot it kills that process and injects a "/mcp" reconnect into the Claude
 # Code terminal so Claude relaunches the server.
 #
-#   TARGET_MATCH  A substring that uniquely identifies your server's launch
-#                 command. "server.py" is fine if it is your only Python MCP
-#                 server; if you run several, narrow it to a folder or full
+#   TARGET_MATCH  Part of your server's launch command that identifies it,
+#                 matched as whole path pieces: "server.py" matches
+#                 ".../server.py" but not "embedding_server.py". If you run
+#                 several Python MCP servers, narrow it to a folder or full
 #                 path such as "my-mcp/server.py".
 #   TARGET_LABEL  How the server is named in status/log messages (cosmetic).
 #   SHELL_CWD     Working directory for the fallback `shell` tool.
@@ -271,6 +272,24 @@ def _session_pids(pids, claude_pid):
             if any(a["pid"] == claude_pid for a in _ancestor_chain(p, all_procs))]
 
 
+def _matches_target(cmd, match):
+    """True if match appears in cmd as whole path pieces, so "server.py" never matches "embedding_server.py"."""
+    cmd = cmd.replace("\\", "/")
+    match = match.replace("\\", "/")
+    if not match:
+        return False
+    edges = ' \t"\'/='
+    start = cmd.find(match)
+    while start != -1:
+        end = start + len(match)
+        starts_clean = start == 0 or match[0] in edges or cmd[start - 1] in edges
+        ends_clean = end == len(cmd) or match[-1] in edges or cmd[end] in edges
+        if starts_clean and ends_clean:
+            return True
+        start = cmd.find(match, start + 1)
+    return False
+
+
 def find_target_pids(session_claude_pid=None):
     """Find the target MCP server process(es). Returns list of PIDs.
     If session_claude_pid is given, only return instances spawned by that
@@ -290,7 +309,7 @@ def find_target_pids(session_claude_pid=None):
         cmd = cmdlines.get(proc["pid"], "").lower()
         if self_dir and self_dir in cmd:  # skip lifeline itself and its --inject child
             continue
-        if match in cmd:
+        if _matches_target(cmd, match):
             pids.append(proc["pid"])
     if session_claude_pid is not None:
         pids = _session_pids(pids, session_claude_pid)
