@@ -37,7 +37,9 @@ SYSTEM_PYTHON = sys.executable
 #                 matched as whole path pieces: "server.py" matches
 #                 ".../server.py" but not "embedding_server.py". If you run
 #                 several Python MCP servers, narrow it to a folder or full
-#                 path such as "my-mcp/server.py".
+#                 path such as "my-mcp/server.py". lifeline never counts
+#                 itself: it skips its own processes by pid and any process
+#                 that runs this file by its absolute path.
 #   TARGET_LABEL  How the server is named in status/log messages (cosmetic).
 #   SHELL_CWD     Working directory for the fallback `shell` tool.
 #
@@ -47,7 +49,7 @@ TARGET_LABEL = os.environ.get("LIFELINE_TARGET_LABEL", "MCP server")
 SHELL_CWD = os.environ.get("LIFELINE_SHELL_CWD", os.getcwd())
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "lifeline", "version": "2.0.0"}
+SERVER_INFO = {"name": "lifeline", "version": "2.0.1"}
 
 # Injection timing (seconds) - tuned for Claude Code's Ink UI
 DELAY_AFTER_MCP_CMD = 1.0
@@ -318,6 +320,34 @@ def _matches_target(cmd, match):
     return False
 
 
+# lifeline's own script (as given and with links resolved), normalized like the
+# command lines it is compared with.
+_LIFELINE_SCRIPTS = {p.replace("\\", "/").lower()
+                     for p in (os.path.abspath(__file__), os.path.realpath(__file__))}
+_LIFELINE_IDS = {}  # pid -> creation time of other lifeline processes known by pid
+
+
+def _remember_lifeline(pid):
+    """Never count pid as a target while it keeps its current creation time
+    (the injector uses this for the lifeline server that started it)."""
+    start = _proc_start(pid)
+    if start is not None:
+        _LIFELINE_IDS[pid] = start
+
+
+def _is_lifeline(pid, cmd):
+    """True for this process, a remembered lifeline pid, or a process running this file.
+    A relative launch ("python server.py") leaves no path in the command line, so
+    the pid checks are what keep this session's lifeline server out of the results.
+    """
+    if pid == os.getpid():
+        return True
+    start = _LIFELINE_IDS.get(pid)
+    if start is not None and _proc_start(pid) == start:
+        return True
+    return any(_matches_target(cmd, script) for script in _LIFELINE_SCRIPTS)
+
+
 def find_target_pids(session_claude_pid=None):
     """Find the target MCP server process(es). Returns list of PIDs.
     If session_claude_pid is given, only return instances spawned by that
@@ -327,17 +357,11 @@ def find_target_pids(session_claude_pid=None):
     if not py_procs:
         return []
     cmdlines = _batch_cmdlines([p["pid"] for p in py_procs])
-    self_pid = os.getpid()
-    self_dir = os.path.basename(os.path.dirname(os.path.abspath(__file__))).lower()
     match = TARGET_MATCH.lower()
     pids = []
     for proc in py_procs:
-        if proc["pid"] == self_pid:
-            continue
         cmd = cmdlines.get(proc["pid"], "").lower()
-        if self_dir and self_dir in cmd:  # skip lifeline itself and its --inject child
-            continue
-        if _matches_target(cmd, match):
+        if _matches_target(cmd, match) and not _is_lifeline(proc["pid"], cmd):
             pids.append(proc["pid"])
     if session_claude_pid is not None:
         pids = _session_pids(pids, session_claude_pid)
@@ -737,7 +761,23 @@ def _wait_for_replacement(claude_pid, old_ids, kill_first, timeout, log):
         time.sleep(VERIFY_POLL)
 
 
-def run_injection(kill_first=False, target_pid=None, kill_all=False, attempt=None):
+def _inject_args(argv):
+    """run_injection() keyword arguments from an --inject command line."""
+    def value(flag):
+        idx = argv.index(flag) if flag in argv else -1
+        return argv[idx + 1] if 0 <= idx < len(argv) - 1 else None
+
+    def number(flag):
+        v = value(flag)
+        return int(v) if v and v.isdigit() else None
+
+    return {"kill_first": "--kill" in argv, "kill_all": "--kill-all" in argv,
+            "target_pid": number("--target"), "lifeline_pid": number("--lifeline-pid"),
+            "attempt": value("--attempt")}
+
+
+def run_injection(kill_first=False, target_pid=None, kill_all=False, attempt=None,
+                  lifeline_pid=None):
     def log(m):
         line = f"[{time.strftime('%H:%M:%S')}] {m}\n"
         try:
@@ -753,6 +793,8 @@ def run_injection(kill_first=False, target_pid=None, kill_all=False, attempt=Non
             pass
 
     kill_first = kill_first or kill_all
+    if lifeline_pid:
+        _remember_lifeline(lifeline_pid)  # the server that started us is no target
     pid = target_pid or find_claude_pid()
 
     state = _read_state() if attempt else None
@@ -912,7 +954,8 @@ def tool_reboot(args):
     }
 
     inject_args = [SYSTEM_PYTHON, os.path.abspath(__file__), "--inject",
-                   "--target", str(claude_pid), "--attempt", attempt]
+                   "--target", str(claude_pid), "--attempt", attempt,
+                   "--lifeline-pid", str(os.getpid())]
     if kill_first:
         inject_args.append("--kill")
     if kill_all:
@@ -1171,17 +1214,6 @@ def serve():
 
 if __name__ == "__main__":
     if "--inject" in sys.argv:
-        target = None
-        if "--target" in sys.argv:
-            idx = sys.argv.index("--target")
-            if idx + 1 < len(sys.argv) and sys.argv[idx + 1].isdigit():
-                target = int(sys.argv[idx + 1])
-        attempt = None
-        if "--attempt" in sys.argv:
-            idx = sys.argv.index("--attempt")
-            if idx + 1 < len(sys.argv):
-                attempt = sys.argv[idx + 1]
-        run_injection(kill_first="--kill" in sys.argv, target_pid=target,
-                      kill_all="--kill-all" in sys.argv, attempt=attempt)
+        run_injection(**_inject_args(sys.argv))
     else:
         serve()

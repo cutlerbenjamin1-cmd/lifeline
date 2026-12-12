@@ -121,7 +121,12 @@ the matching `LIFELINE_*` environment variables:
   `embedding_server.py`. It works as-is if your MCP server is the only Python
   `server.py` you launch; if you run several, narrow it (for example
   `my-mcp/server.py`, or a distinctive folder name). Matching is already limited
-  to your Claude Code session's process tree, except for `kill_all`.
+  to your Claude Code session's process tree, except for `kill_all`. lifeline
+  never counts itself, although it is a `server.py` too: it skips its own
+  processes by pid and any process that runs its file by the absolute path.
+  Give that absolute path in the config, as above, so other sessions' lifeline
+  instances are recognised as well; with a relative path only this session's
+  are, which matters for `kill_all`.
 - `TARGET_LABEL` - cosmetic name used in status and log messages.
 - `SHELL_CWD` - working directory for the `shell` tool.
 
