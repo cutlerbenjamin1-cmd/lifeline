@@ -28,9 +28,10 @@ SYSTEM_PYTHON = sys.executable
 # ---------------------------------------------------------------------------
 # lifeline watches ONE target MCP server that Claude Code launched. It finds
 # that server's process by matching TARGET_MATCH against process command lines
-# (constrained to the current Claude Code session's process tree), then on
-# reboot it kills that process and injects a "/mcp" reconnect into the Claude
-# Code terminal so Claude relaunches the server.
+# (constrained to the current Claude Code session's process tree). On reboot
+# it brings the Claude Code window to the front, injects a "/mcp" reconnect so
+# Claude relaunches the server, then checks that the old process was replaced
+# by a new one.
 #
 #   TARGET_MATCH  Part of your server's launch command that identifies it,
 #                 matched as whole path pieces: "server.py" matches
@@ -46,12 +47,23 @@ TARGET_LABEL = os.environ.get("LIFELINE_TARGET_LABEL", "MCP server")
 SHELL_CWD = os.environ.get("LIFELINE_SHELL_CWD", os.getcwd())
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "lifeline", "version": "1.0.0"}
+SERVER_INFO = {"name": "lifeline", "version": "2.0.0"}
 
 # Injection timing (seconds) - tuned for Claude Code's Ink UI
 DELAY_AFTER_MCP_CMD = 1.0
 DELAY_AFTER_SELECT = 0.3
 DELAY_AFTER_ARROW = 0.2
+DELAY_AFTER_FOCUS = 0.3   # a freshly activated terminal can drop the first keys
+
+# Reboot verification (seconds)
+FOCUS_WAIT = 8.0          # reboot() waits this long for the injector's focus result
+VERIFY_TIMEOUT = 25.0     # injector waits this long for new target pids after the keys
+VERIFY_POLL = 1.0
+ORPHAN_GRACE = 5.0        # old pids may linger this long next to new ones before kill_first kills them
+NOTICE_DELAY = 5.0        # min. time between the Reconnect key and typing the notice
+
+FOCUS_HINT = ("Claude Code window was probably not the active window: "
+              "focus it and retry, or run /mcp")
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  WIN32 CONSTANTS & STRUCTURES
@@ -65,6 +77,15 @@ kernel32.CreateFileW.restype = ctypes.wintypes.HANDLE
 user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
 user32.SetForegroundWindow.argtypes = [ctypes.wintypes.HWND]
 user32.SetForegroundWindow.restype = ctypes.wintypes.BOOL
+user32.GetAncestor.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.UINT]
+user32.GetAncestor.restype = ctypes.wintypes.HWND
+kernel32.GetConsoleWindow.restype = ctypes.wintypes.HWND
+_kernel32_le = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32_le.OpenProcess.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
+_kernel32_le.OpenProcess.restype = ctypes.wintypes.HANDLE
+kernel32.WaitForSingleObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD]
+kernel32.GetProcessTimes.argtypes = [ctypes.wintypes.HANDLE] + [ctypes.POINTER(ctypes.wintypes.FILETIME)] * 4
+kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
 
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE = ctypes.c_void_p(-1).value
@@ -77,6 +98,12 @@ KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 VK_RETURN = 0x0D
 VK_DOWN = 0x28
+VK_MENU = 0x12
+GA_ROOTOWNER = 3
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SYNCHRONIZE = 0x00100000
+WAIT_TIMEOUT = 0x102
+ERROR_INVALID_PARAMETER = 87
 SW_RESTORE = 9
 SPI_GETFOREGROUNDLOCKTIMEOUT = 0x2000
 SPI_SETFOREGROUNDLOCKTIMEOUT = 0x2001
@@ -195,7 +222,8 @@ def _batch_cmdlines(pids):
             ['powershell', '-NoProfile', '-Command',
              f'Get-CimInstance Win32_Process -Filter "{filter_expr}" | '
              'ForEach-Object { "$($_.ProcessId)|$($_.CommandLine)" }'],
-            text=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=10
+            text=True, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=10
         )
         result = {}
         for line in out.strip().splitlines():
@@ -319,12 +347,43 @@ def find_target_pids(session_claude_pid=None):
 def kill_pid(pid):
     try:
         result = subprocess.run(
-            f"taskkill /PID {pid} /F", capture_output=True, text=True,
-            creationflags=subprocess.CREATE_NO_WINDOW, timeout=5
+            f"taskkill /PID {pid} /F", stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5
         )
         return result.returncode == 0
     except Exception:
         return False
+
+
+def _proc_start(pid):
+    """Creation time of pid (FILETIME int), None if it is not running, -1 if it can't be queried."""
+    h = _kernel32_le.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
+    if not h:
+        # Only "no such process" means gone; access denied must not read as a dead server.
+        return None if ctypes.get_last_error() == ERROR_INVALID_PARAMETER else -1
+    try:
+        if kernel32.WaitForSingleObject(h, 0) != WAIT_TIMEOUT:
+            return None
+        times = [ctypes.wintypes.FILETIME() for _ in range(4)]
+        if not kernel32.GetProcessTimes(h, *[ctypes.byref(t) for t in times]):
+            return None
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def _process_ids(pids):
+    """{str(pid): creation time} for the pids still running - pid + start time survives pid reuse."""
+    ids = {}
+    for p in pids:
+        start = _proc_start(p)
+        if start is not None:
+            ids[str(p)] = start
+    return ids
+
+
+def _still_running(ids):
+    return sorted(int(p) for p, start in ids.items() if _proc_start(int(p)) == start)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -391,18 +450,22 @@ _TERMINAL_HOSTS = {"windowsterminal.exe", "conhost.exe", "openconsole.exe",
 _GHOST_CLASSES = {"pseudoconsolewindow", "foregroundstaging"}
 
 
-def _console_title_of(pid):
-    """Read the console title of the target process via AttachConsole.
-    Claude Code sets it to the conversation title, and the hosting terminal
-    displays it as the window title - a deterministic session -> window link.
+def _console_info(pid):
+    """Read (console title, top-level window owning the console window) of pid via AttachConsole.
+    Under ConPTY GetConsoleWindow is a hidden PseudoConsoleWindow owned by the
+    hosting terminal's window; with classic conhost it is the window itself.
+    Claude Code sets the title to the conversation title, which the terminal
+    displays as its window title (fallback link when there is no owner).
     """
     kernel32.FreeConsole()
     if not kernel32.AttachConsole(ctypes.wintypes.DWORD(pid)):
-        return ""
+        return "", 0
     try:
         buf = ctypes.create_unicode_buffer(1024)
         n = kernel32.GetConsoleTitleW(buf, 1024)
-        return buf.value if n else ""
+        con = kernel32.GetConsoleWindow()
+        host = user32.GetAncestor(con, GA_ROOTOWNER) if con else 0
+        return (buf.value if n else ""), (host or 0)
     finally:
         kernel32.FreeConsole()
 
@@ -433,6 +496,8 @@ def _find_claude_window(target_pid):
     """Find the terminal window hosting the target Claude process.
 
     Tries, in order:
+    0. Root owner of the target's console window (deterministic, also for
+       delegated Windows Terminal, which is not in claude's process tree).
     1. Windows owned by claude's ancestor chain or their direct children
        (standalone conhost owns the console window as a child of the shell).
     2. Window whose title matches the target's console title (Windows
@@ -464,6 +529,11 @@ def _find_claude_window(target_pid):
     user32.EnumWindows(enum_proc, 0)
     windows = [(p, h) for p, h in windows if _is_real_window(h)]
 
+    # 0. Owner of the console window
+    console_title, console_host = _console_info(target_pid)
+    if console_host and any(h == console_host for _p, h in windows):
+        return console_host
+
     # 1. Process-tree match (setups where the window owner is in the tree)
     for cpid in chain_pids:
         owned = [h for p, h in windows if p == cpid]
@@ -476,7 +546,7 @@ def _find_claude_window(target_pid):
 
     # 2. Console-title match (handles delegated Windows Terminal, including
     #    multiple WT windows hosting different Claude sessions)
-    console_core = _title_core(_console_title_of(target_pid))
+    console_core = _title_core(console_title)
     if console_core:
         for _p, hwnd in windows:
             win_core = _title_core(_window_title(hwnd))
@@ -518,15 +588,28 @@ def _force_foreground(hwnd):
     """Bring hwnd to the foreground, defeating Windows' foreground lock.
 
     A bare SetForegroundWindow is refused unless the caller already owns the
-    foreground. The reliable workaround: relax the lock timeout, restore the
-    window if minimized, and attach our input queue to the current foreground
-    thread for the duration of the call. Returns True once hwnd is foreground.
+    foreground. Workarounds: relax the lock timeout, restore the window if
+    minimized, attach our input queue to the current foreground thread for
+    the duration of the call and, if that is refused, retry after an Alt tap
+    (the system lifts the foreground lock on Alt; the tap goes to the window
+    that has focus at that moment, never to hwnd). Returns True only when
+    GetForegroundWindow still reports hwnd after a short settle delay.
     """
     if user32.GetForegroundWindow() == hwnd:
         return True
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
+    for alt_tap in (False, True):
+        if _try_foreground(hwnd, alt_tap):
+            time.sleep(DELAY_AFTER_FOCUS)
+            if user32.GetForegroundWindow() == hwnd:
+                return True
+    return False
 
+
+def _try_foreground(hwnd, alt_tap):
+    if user32.GetForegroundWindow() == hwnd:
+        return True  # never send the Alt tap to hwnd itself
     prev_timeout = ctypes.wintypes.DWORD()
     user32.SystemParametersInfoW(SPI_GETFOREGROUNDLOCKTIMEOUT, 0,
                                  ctypes.byref(prev_timeout), 0)
@@ -539,6 +622,10 @@ def _force_foreground(hwnd):
     attached = bool(fg_thread and fg_thread != our_thread
                     and user32.AttachThreadInput(our_thread, fg_thread, True))
     try:
+        if alt_tap:
+            _send_input_key(vk=VK_MENU)
+            _send_input_key(vk=VK_MENU, up=True)
+            time.sleep(0.05)
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
         user32.SetActiveWindow(hwnd)
@@ -563,6 +650,8 @@ def inject_sendkeys(keystrokes, hwnd):
     if not _force_foreground(hwnd):
         return False  # couldn't get focus; aborting beats typing into the wrong window
     for char, vk in keystrokes:
+        if user32.GetForegroundWindow() != hwnd:
+            return False  # focus moved away mid-sequence
         if vk:
             _send_input_key(vk=vk, up=False)
             time.sleep(0.02)
@@ -585,16 +674,74 @@ def inject(keystrokes, hwnd):
 # ═══════════════════════════════════════════════════════════════════════════
 #  INJECTION MODE (--inject flag)
 #  Spawned as a detached subprocess so timing delays don't block the server.
-#  Sequence: /mcp → Enter → Enter → ↓ → Enter
+#  Sequence: focus window → /mcp → Enter → Enter → ↓ → Enter → verify that the
+#  old target pids are gone and new ones exist → notice (on success only).
+#  Progress and outcome go to reboot_state.json, read by reboot() and status().
 # ═══════════════════════════════════════════════════════════════════════════
 
 INJECT_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inject.log")
+REBOOT_STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reboot_state.json")
 
-def run_injection(kill_first=False, target_pid=None, kill_all=False):
+
+def _read_state():
+    try:
+        with open(REBOOT_STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_state(state):
+    state["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    tmp = f"{REBOOT_STATE}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=1)
+    for i in range(20):
+        try:
+            os.replace(tmp, REBOOT_STATE)
+            return
+        except PermissionError:  # a reader holds the file open for a moment
+            if i == 19:
+                os.remove(tmp)
+                raise
+            time.sleep(0.05)
+
+
+def _injector_running(state):
+    inj = state.get("injector") or {}
+    return bool(inj.get("pid")) and _proc_start(inj["pid"]) == inj.get("start")
+
+
+def _wait_for_replacement(claude_pid, old_ids, kill_first, timeout, log):
+    """Poll until the old target pids are gone and new ones exist. Returns (new, surviving, killed)."""
+    deadline = time.time() + timeout
+    new_since = None
+    killed = []
+    while True:
+        new = sorted(p for p in find_target_pids(claude_pid)
+                     if old_ids.get(str(p)) != _proc_start(p))
+        surviving = _still_running(old_ids)
+        if new and not surviving:
+            return new, surviving, killed
+        if new and surviving:
+            new_since = new_since or time.time()
+            if kill_first and not killed and time.time() - new_since >= ORPHAN_GRACE:
+                for dpid in surviving:
+                    log(f"killed old {TARGET_LABEL} pid {dpid} (survived the reconnect)"
+                        if kill_pid(dpid) else f"kill FAILED for old {TARGET_LABEL} pid {dpid}")
+                killed = surviving
+                time.sleep(0.5)
+                continue
+        if time.time() >= deadline:
+            return new, surviving, killed
+        time.sleep(VERIFY_POLL)
+
+
+def run_injection(kill_first=False, target_pid=None, kill_all=False, attempt=None):
     def log(m):
         line = f"[{time.strftime('%H:%M:%S')}] {m}\n"
         try:
-            # FreeConsole (in _console_title_of) invalidates console-backed
+            # FreeConsole (in _console_info) invalidates console-backed
             # stderr - a plain write here would kill the injector mid-sequence
             sys.stderr.write(line)
         except Exception:
@@ -606,78 +753,123 @@ def run_injection(kill_first=False, target_pid=None, kill_all=False):
             pass
 
     kill_first = kill_first or kill_all
-
     pid = target_pid or find_claude_pid()
-    if pid is None:
-        log("ERROR: Claude Code process not found")
+
+    state = _read_state() if attempt else None
+    if attempt and (state is None or state.get("attempt") != attempt):
+        log(f"ERROR: no reboot state for attempt {attempt} (replaced by a newer attempt?) - aborting")
+        sys.exit(1)
+    if state is None:  # manual `--inject` run, not started by reboot()
+        old = find_target_pids(pid) if pid else []
+        state = {"attempt": time.strftime("%Y%m%d-%H%M%S") + "-cli",
+                 "started": time.strftime("%Y-%m-%d %H:%M:%S"), "claude_pid": pid,
+                 "old_pids": old, "old_ids": _process_ids(old),
+                 "kill_first": kill_first, "kill_all": kill_all, "outcome": "pending"}
+    state["injector"] = {"pid": os.getpid(), "start": _proc_start(os.getpid())}
+    old_ids = state.get("old_ids", {})
+
+    def update(**fields):
+        state.update(fields)
+        try:
+            _write_state(state)
+        except OSError as e:
+            log(f"could not write {REBOOT_STATE}: {e}")
+
+    def fail(error, hint):
+        surviving = _still_running(old_ids)
+        update(outcome="failed", error=error, hint=hint, surviving_pids=surviving)
+        log(f"FAILED: {error} | surviving {TARGET_LABEL} pids: {surviving}")
         sys.exit(1)
 
-    log(f"target claude pid: {pid}")
+    log(f"attempt {state['attempt']}: target claude pid: {pid}, "
+        f"old {TARGET_LABEL} pids: {state.get('old_pids')}")
+    try:
+        if pid is None:
+            fail("Claude Code process not found - nothing was sent", "run /mcp")
+        update(stage="finding the Claude Code window")
+        hwnd = _find_claude_window(pid)
+        if not hwnd:
+            fail("Claude Code window not found - nothing was sent or killed", "run /mcp")
+        log(f"target window: {hwnd:#x} title={_title_core(_window_title(hwnd))!r}")
 
-    # Resolve the window before killing anything - if we can't find it, we
-    # can't reconnect, so leave the target alone.
-    hwnd = _find_claude_window(pid)
-    if not hwnd:
-        log("ERROR: Claude window not found - aborting before killing anything")
-        sys.exit(1)
-    log(f"target window: {hwnd:#x} title={_title_core(_window_title(hwnd))!r}")
+        # Focus before killing anything: no reconnect without focus.
+        update(stage="bringing the Claude Code window to the front")
+        was_in_front = user32.GetForegroundWindow() == hwnd
+        if not _force_foreground(hwnd):
+            fail("could not bring the Claude Code window to the foreground - "
+                 "nothing was sent or killed", FOCUS_HINT)
+        log("window in front" + ("" if was_in_front else " (switched)"))
+        update(stage="sending the /mcp reconnect keys", focused=True, was_in_front=was_in_front)
+        time.sleep(0.5)  # let reboot() return before the keys arrive, like before
 
-    if kill_first:
-        scope = "all sessions" if kill_all else "this session"
-        pids = find_target_pids(None if kill_all else pid)
-        if not pids:
-            log(f"no {TARGET_LABEL} processes to kill ({scope})")
-        for dpid in pids:
-            if kill_pid(dpid):
-                log(f"killed {TARGET_LABEL} pid {dpid} ({scope})")
-            else:
-                log(f"kill returned nonzero for pid {dpid} (already dead?)")
-        if pids:
-            time.sleep(0.5)
+        if kill_all:
+            every = find_target_pids(None)
+            mine = set(_session_pids(every, pid))
+            others = [p for p in every if p not in mine]
+            for dpid in others:
+                log(f"killed {TARGET_LABEL} pid {dpid} (other session)" if kill_pid(dpid)
+                    else f"kill FAILED for {TARGET_LABEL} pid {dpid} (other session)")
+            update(killed_other_sessions=others)
 
-    # Stage 1: type /mcp and press Enter
-    stage1 = [(ch, 0) for ch in "/mcp"] + [("\r", VK_RETURN)]
-    ok, method = inject(stage1, hwnd)
-    log(f"stage 1 (/mcp + Enter): {method}" if ok else f"stage 1 FAILED: {method}")
-    if not ok:
-        sys.exit(1)
-    time.sleep(DELAY_AFTER_MCP_CMD)
+        # Menu choreography for the current Claude Code /mcp UI:
+        #   /mcp ⏎  (open server list)
+        #   ⏎       (select the first-listed server = target)
+        #   ↓       (move to the Reconnect action)
+        #   ⏎       (fire Reconnect)
+        # Only ever verified with the target still running, so it is not killed before this.
+        # If the menu layout changes again, this is the block to update.
+        stages = [
+            ("/mcp + Enter", [(ch, 0) for ch in "/mcp"] + [("\r", VK_RETURN)], DELAY_AFTER_MCP_CMD),
+            ("select server", [("\r", VK_RETURN)], DELAY_AFTER_SELECT),
+            ("down arrow", [("\x00", VK_DOWN)], DELAY_AFTER_ARROW),
+            ("reconnect", [("\r", VK_RETURN)], 0),
+        ]
+        for n, (label, keys, delay) in enumerate(stages, 1):
+            ok, method = inject(keys, hwnd)
+            if not ok:
+                fail(f"stage {n} ({label}) not sent: {method}"
+                     + ("; the /mcp menu may still be open" if n > 1 else ""), FOCUS_HINT)
+            log(f"stage {n} ({label}): {method}")
+            time.sleep(delay)
+        keys_done = time.time()
 
-    # Menu choreography for the current Claude Code /mcp UI:
-    #   /mcp ⏎  (open server list)
-    #   ⏎       (select the first-listed server = target)
-    #   ↓       (move to the Reconnect action)
-    #   ⏎       (fire Reconnect)
-    # This path is now uniform whether target is alive or freshly killed -
-    # older builds let a 3rd Enter reconnect a dead server, that no longer
-    # holds. If the menu layout changes again, this is the block to update.
+        log("injection sequence complete - verifying")
+        update(stage=f"verifying: waiting for the old {TARGET_LABEL} pids to go and new ones to start",
+               keys_sent=True)
+        new, surviving, killed = _wait_for_replacement(pid, old_ids, kill_first,
+                                                       VERIFY_TIMEOUT, log)
+        if killed:
+            update(killed_pids=killed)
+        if new and surviving:
+            fail(f"new {TARGET_LABEL} pids {new} started, but old pids {surviving} are still "
+                 f"running{' after the kill' if killed else ''}",
+                 "kill the old pids or run /mcp")
+        if surviving:
+            why = ("the window was already in front - Claude Code may have been busy or the "
+                   "/mcp menu differs from the key sequence, check the screen" if was_in_front
+                   else "the keys went out right after a forced focus switch and may have "
+                   "been dropped")
+            fail(f"reconnect did not happen within {VERIFY_TIMEOUT:.0f}s: old {TARGET_LABEL} "
+                 f"pids still running and no new ones ({why})", FOCUS_HINT)
+        if not new:
+            fail(f"old {TARGET_LABEL} processes are gone but no new ones started within "
+                 f"{VERIFY_TIMEOUT:.0f}s", "run /mcp and check why the server does not start")
 
-    # Stage 2: Enter to select the (first-listed) target server
-    ok, method = inject([("\r", VK_RETURN)], hwnd)
-    log(f"stage 2 (select server): {method}" if ok else f"stage 2 FAILED: {method}")
-    if not ok:
-        sys.exit(1)
-    time.sleep(DELAY_AFTER_SELECT)
+        update(outcome="success", stage="done", new_pids=new, surviving_pids=[])
+        log(f"verified: old {TARGET_LABEL} pids {state.get('old_pids')} gone, new pids {new}")
 
-    # Stage 3: Down arrow to the Reconnect action
-    ok, method = inject([("\x00", VK_DOWN)], hwnd)
-    log(f"stage 3 (down arrow): {method}" if ok else f"stage 3 FAILED: {method}")
-    if not ok:
-        sys.exit(1)
-    time.sleep(DELAY_AFTER_ARROW)
-
-    # Stage 4: Enter to fire Reconnect
-    ok, method = inject([("\r", VK_RETURN)], hwnd)
-    log(f"stage 4 (reconnect): {method}" if ok else f"stage 4 FAILED: {method}")
-
-    log("injection sequence complete")
-
-    # Wait for reconnect to settle, then send a status prompt
-    time.sleep(5.0)
-    status_msg = f"[lifeline] {TARGET_LABEL} rebooted."
-    notify = [(ch, 0) for ch in status_msg] + [("\r", VK_RETURN)]
-    ok, method = inject(notify, hwnd)
-    log(f"status prompt: {method}" if ok else f"status prompt FAILED: {method}")
+        time.sleep(max(0.0, keys_done + NOTICE_DELAY - time.time()))
+        old_txt = ", ".join(str(p) for p in state.get("old_pids") or []) or "none"
+        status_msg = (f"[lifeline] {TARGET_LABEL} rebooted (verified): pids {old_txt} -> "
+                      f"{', '.join(str(p) for p in new)}.")
+        notify = [(ch, 0) for ch in status_msg] + [("\r", VK_RETURN)]
+        ok, method = inject(notify, hwnd)
+        update(notice_sent=ok)
+        log(f"status prompt: {method}" if ok else f"status prompt FAILED: {method}")
+    except SystemExit:
+        raise
+    except Exception as e:
+        fail(f"injector crashed: {e!r}", "see inject.log, run /mcp")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -690,30 +882,85 @@ def tool_reboot(args):
 
     claude_pid = find_claude_pid()
     if claude_pid is None:
-        return {"success": False, "error": "Claude Code process not found - cannot inject keystrokes."}
+        return {"success": False, "status": "failed",
+                "error": "Claude Code process not found - cannot inject keystrokes."}
 
-    target_pids = find_target_pids(None if kill_all else claude_pid)
+    prev = _read_state()
+    if prev and prev.get("outcome") == "pending" and _injector_running(prev):
+        return {"success": False, "status": "failed",
+                "error": f"reboot attempt {prev.get('attempt')} is still running - "
+                         "wait for it and check status()"}
+
+    old_pids = find_target_pids(claude_pid)
+    attempt = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    state = {
+        "attempt": attempt,
+        "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "claude_pid": claude_pid,
+        "old_pids": old_pids,
+        "old_ids": _process_ids(old_pids),
+        "kill_first": bool(kill_first or kill_all),
+        "kill_all": bool(kill_all),
+        "outcome": "pending",
+        "stage": "starting the injector",
+    }
+    base = {
+        "attempt": attempt,
+        "claude_pid": claude_pid,
+        "kill_scope": "all sessions" if kill_all else "this session only",
+        "old_target_pids": old_pids,
+    }
 
     inject_args = [SYSTEM_PYTHON, os.path.abspath(__file__), "--inject",
-                    "--target", str(claude_pid)]
+                   "--target", str(claude_pid), "--attempt", attempt]
     if kill_first:
         inject_args.append("--kill")
     if kill_all:
         inject_args.append("--kill-all")
+    try:
+        _write_state(state)
+        proc = subprocess.Popen(
+            inject_args,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except OSError as e:
+        return {**base, "success": False, "status": "failed",
+                "error": f"could not start the injector: {e}", "hint": "run /mcp"}
 
-    subprocess.Popen(
-        inject_args,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-
-    return {
-        "success": True,
-        "message": f"Reboot sequence initiated. The {TARGET_LABEL} should reconnect in ~5 seconds.",
-        "claude_pid": claude_pid,
-        "kill_scope": "all sessions" if kill_all else "this session only",
-        "target_pids_found": target_pids,
-        "kill_requested": kill_first or kill_all,
-    }
+    deadline = time.time() + FOCUS_WAIT
+    cur = state
+    while time.time() < deadline:
+        time.sleep(0.1)
+        exited = proc.poll() is not None
+        cur = _read_state() or cur
+        if cur.get("attempt") != attempt:
+            continue
+        if cur.get("outcome") == "failed":
+            return {**base, "success": False, "status": "failed", "error": cur.get("error"),
+                    "hint": cur.get("hint"), "surviving_pids": cur.get("surviving_pids", [])}
+        if cur.get("focused"):
+            return {**base, "status": "pending",
+                    "message": "The Claude Code window is in front and the /mcp reconnect keys "
+                               "are being sent. NOT verified yet: the injector now waits up to "
+                               f"{VERIFY_TIMEOUT:.0f}s for the old {TARGET_LABEL} pids to be gone and new "
+                               f"ones to exist, and only then types '[lifeline] {TARGET_LABEL} rebooted "
+                               "(verified): ...' into the prompt. On failure nothing is typed. "
+                               "Confirm with status(): last_reboot.outcome must be 'success'."}
+        if exited:
+            error = (f"injector exited (code {proc.returncode}) without reporting - "
+                     "see inject.log")
+            state.update(outcome="failed", error=error, hint="run /mcp",
+                         surviving_pids=_still_running(state["old_ids"]))
+            try:
+                _write_state(state)
+            except OSError:
+                pass
+            return {**base, "success": False, "status": "failed", "error": error,
+                    "hint": "run /mcp", "surviving_pids": state["surviving_pids"]}
+    return {**base, "status": "pending",
+            "message": f"The injector has not confirmed focus after {FOCUS_WAIT:.0f}s "
+                       f"(stage: {cur.get('stage')}). Nothing is verified - check status()."}
 
 
 def tool_status(_args):
@@ -721,7 +968,7 @@ def tool_status(_args):
     all_pids = find_target_pids()
     session_pids = _session_pids(all_pids, claude_pid)
     ancestors = [(a["pid"], a["name"]) for a in _walk_ancestors()]
-    return {
+    result = {
         "lifeline_pid": os.getpid(),
         "ancestors": ancestors,
         "claude_pid": claude_pid,
@@ -729,6 +976,16 @@ def tool_status(_args):
         "target_pids": session_pids,
         "other_session_target_pids": [p for p in all_pids if p not in session_pids],
     }
+    last = _read_state()
+    if last:
+        old_ids = last.pop("old_ids", {})
+        last["old_pids_still_running"] = _still_running(old_ids)
+        last["this_session"] = last.get("claude_pid") == claude_pid
+        if last.get("outcome") == "pending" and not _injector_running(last):
+            last["note"] = "the injector is no longer running and recorded no outcome - see inject.log"
+        last["injector"] = (last.get("injector") or {}).get("pid")
+        result["last_reboot"] = last
+    return result
 
 
 def tool_shell(args):
@@ -738,7 +995,7 @@ def tool_shell(args):
         return {"success": False, "error": "command is required"}
     try:
         result = subprocess.run(
-            command, shell=True, capture_output=True, text=True,
+            command, shell=True, stdin=subprocess.DEVNULL, capture_output=True, text=True,
             timeout=timeout, cwd=SHELL_CWD,
         )
         return {
@@ -775,24 +1032,28 @@ TOOL_DISPATCH = {
 TOOL_DEFS = [
     {
         "name": "reboot",
-        "description": "Kill the target MCP server and trigger a Claude Code /mcp reconnect. Use when the target's tools are failing or it has crashed.",
+        "description": ("Reconnect the target MCP server by typing /mcp into this Claude Code window. Use when the target's tools are failing or it has crashed. "
+                        "The window is brought to the front first; if focus can't be confirmed nothing is typed and the result is status 'failed'. "
+                        "Otherwise the result is status 'pending': a background injector sends the keys, then checks that the old target pids "
+                        f"are gone and new ones exist, and only then types '[lifeline] {TARGET_LABEL} rebooted (verified): ...' into the prompt. "
+                        "On failure nothing is typed - confirm with status() (last_reboot.outcome)."),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "kill_first": {
                     "type": "boolean",
-                    "description": "Kill this session's target server process before reconnecting (default: true)",
+                    "description": "Kill this session's old target-server processes that are still alive after the reconnect started new ones (default: true). Nothing is killed before the reconnect.",
                 },
                 "kill_all": {
                     "type": "boolean",
-                    "description": "Kill every matching target-server instance on the machine, including other Claude sessions' (default: false)",
+                    "description": "Also kill every other Claude session's matching target-server instance before the reconnect; those sessions are not reconnected (default: false)",
                 }
             },
         },
     },
     {
         "name": "status",
-        "description": "Check whether the target MCP server and Claude Code are running.",
+        "description": "Check whether the target MCP server and Claude Code are running, and show the last reboot attempt (outcome, error/hint, old and new target pids, old pids still running).",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -915,7 +1176,12 @@ if __name__ == "__main__":
             idx = sys.argv.index("--target")
             if idx + 1 < len(sys.argv) and sys.argv[idx + 1].isdigit():
                 target = int(sys.argv[idx + 1])
+        attempt = None
+        if "--attempt" in sys.argv:
+            idx = sys.argv.index("--attempt")
+            if idx + 1 < len(sys.argv):
+                attempt = sys.argv[idx + 1]
         run_injection(kill_first="--kill" in sys.argv, target_pid=target,
-                      kill_all="--kill-all" in sys.argv)
+                      kill_all="--kill-all" in sys.argv, attempt=attempt)
     else:
         serve()

@@ -2,9 +2,11 @@
 __pycache__/
 *.py[cod]
 
-# lifeline runtime injection log
+# lifeline runtime injection log and reboot state
 inject.log
 *.log
+reboot_state.json
+reboot_state.json.*.tmp
 
 # editors, OS cruft
 .idea/
